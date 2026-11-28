@@ -5,7 +5,14 @@ from psycopg import Connection
 from psycopg.types.json import Jsonb
 
 from app.db import get_connection
-from app.models import AdjustmentOut, DayCloseOut, EventIn, StoreDayTotalOut
+from app.giftcards import apply_giftcard_redemption
+from app.loyalty import apply_loyalty_event
+from app.models import (
+    AdjustmentOut,
+    DayCloseOut,
+    EventIn,
+    StoreDayTotalOut,
+)
 
 _TOTAL_FIELDS = (
     "store_id",
@@ -166,7 +173,7 @@ def _apply_return_or_void(
     event_type: str,
     amount_minor: int,
     sale_id: str,
-) -> None:
+) -> str:
     sale = connection.execute(
         """
         SELECT amount_minor, returned_minor, status
@@ -182,13 +189,13 @@ def _apply_return_or_void(
     sale_amount, returned_minor, sale_status = sale
     if sale_status != "ACTIVE":
         _set_event_result(connection, event_id, "DECLINED", business_day)
-        return
+        return "DECLINED"
 
     if event_type == "return":
         applied_amount = min(amount_minor, sale_amount - returned_minor)
         if applied_amount == 0:
             _set_event_result(connection, event_id, "DECLINED", business_day)
-            return
+            return "DECLINED"
         connection.execute(
             """
             UPDATE sales_index
@@ -206,7 +213,7 @@ def _apply_return_or_void(
 
     if applied_amount == 0:
         _set_event_result(connection, event_id, "APPLIED", business_day, 0)
-        return
+        return "APPLIED"
 
     effective_day, adjusted = _apply_effect(
         connection,
@@ -217,13 +224,15 @@ def _apply_return_or_void(
         -applied_amount,
         sale_id,
     )
+    status = "ADJUSTMENT_BOOKED" if adjusted else "APPLIED"
     _set_event_result(
         connection,
         event_id,
-        "ADJUSTMENT_BOOKED" if adjusted else "APPLIED",
+        status,
         effective_day,
         applied_amount,
     )
+    return status
 
 
 def _resolve_orphans(
@@ -270,23 +279,108 @@ def _resolve_orphans(
     return resolved_count
 
 
+def _apply_event(
+    connection: Connection,
+    event: EventIn,
+    business_day: date,
+) -> tuple[str, int]:
+    if event.event_type == "sale":
+        sale_id = event.sale_id
+        if sale_id is None:
+            raise ValueError("sale events require sale_id.")
+        connection.execute(
+            """
+            INSERT INTO sales_index (
+                sale_id, store_id, business_day, amount_minor, status
+            )
+            VALUES (%s, %s, %s, %s, 'ACTIVE')
+            """,
+            (sale_id, event.store_id, business_day, event.amount_minor),
+        )
+        effective_day, adjusted = _apply_effect(
+            connection,
+            event.event_id,
+            event.store_id,
+            business_day,
+            "sale",
+            event.amount_minor,
+            None,
+        )
+        status = "ADJUSTMENT_BOOKED" if adjusted else "APPLIED"
+        _set_event_result(connection, event.event_id, status, effective_day)
+        return status, _resolve_orphans(connection, sale_id)
+
+    if event.event_type in ("return", "void"):
+        sale_id = event.referenced_sale_id
+        if sale_id is None:
+            raise ValueError("return and void events require referenced_sale_id.")
+        exists = connection.execute(
+            "SELECT 1 FROM sales_index WHERE sale_id = %s",
+            (sale_id,),
+        ).fetchone()
+        if exists is None:
+            connection.execute(
+                """
+                INSERT INTO orphan_events (
+                    event_id, referenced_sale_id, event_type, occurred_at,
+                    amount_minor, status, payload
+                )
+                VALUES (%s, %s, %s, %s, %s, 'PARKED', %s)
+                """,
+                (
+                    event.event_id,
+                    sale_id,
+                    event.event_type,
+                    event.occurred_at,
+                    event.amount_minor,
+                    Jsonb(event.model_dump(mode="json")),
+                ),
+            )
+            _set_event_result(
+                connection,
+                event.event_id,
+                "PARKED",
+                business_day,
+            )
+            return "PARKED", 0
+        return (
+            _apply_return_or_void(
+                connection,
+                event.event_id,
+                event.store_id,
+                business_day,
+                event.event_type,
+                event.amount_minor,
+                sale_id,
+            ),
+            0,
+        )
+
+    if event.event_type == "giftcard_redeem":
+        return apply_giftcard_redemption(connection, event, business_day), 0
+    return apply_loyalty_event(connection, event, business_day), 0
+
+
 def ingest_batch(events: list[EventIn]) -> dict[str, int]:
     result = {
         "processed_count": 0,
         "duplicate_count": 0,
         "parked_count": 0,
         "resolved_count": 0,
+        "applied_count": 0,
+        "declined_count": 0,
     }
 
     with get_connection() as connection:
         sale_ids: set[str] = set()
         for event in events:
-            sale_id = (
-                event.sale_id
-                if event.event_type == "sale"
-                else event.referenced_sale_id
-            )
-            if sale_id is not None:
+            if event.event_type == "sale":
+                sale_id = event.sale_id
+            elif event.event_type in ("return", "void"):
+                sale_id = event.referenced_sale_id
+            else:
+                sale_id = None
+            if sale_id:
                 sale_ids.add(sale_id)
         for sale_id in sorted(sale_ids):
             connection.execute(
@@ -332,83 +426,18 @@ def ingest_batch(events: list[EventIn]) -> dict[str, int]:
                 result["duplicate_count"] += 1
                 continue
             result["processed_count"] += 1
-
-            if event.event_type == "sale":
-                sale_id = event.sale_id
-                if sale_id is None:
-                    raise ValueError("sale events require sale_id.")
-                connection.execute(
-                    """
-                    INSERT INTO sales_index (
-                        sale_id, store_id, business_day, amount_minor, status
-                    )
-                    VALUES (%s, %s, %s, %s, 'ACTIVE')
-                    """,
-                    (sale_id, event.store_id, business_day, event.amount_minor),
-                )
-                effective_day, adjusted = _apply_effect(
-                    connection,
-                    event.event_id,
-                    event.store_id,
-                    business_day,
-                    "sale",
-                    event.amount_minor,
-                    None,
-                )
-                _set_event_result(
-                    connection,
-                    event.event_id,
-                    "ADJUSTMENT_BOOKED" if adjusted else "APPLIED",
-                    effective_day,
-                )
-                result["resolved_count"] += _resolve_orphans(
-                    connection,
-                    sale_id,
-                )
-                continue
-
-            sale_id = event.referenced_sale_id
-            if sale_id is None:
-                raise ValueError("return and void events require referenced_sale_id.")
-            if connection.execute(
-                "SELECT 1 FROM sales_index WHERE sale_id = %s",
-                (sale_id,),
-            ).fetchone() is None:
-                connection.execute(
-                    """
-                    INSERT INTO orphan_events (
-                        event_id, referenced_sale_id, event_type, occurred_at,
-                        amount_minor, status, payload
-                    )
-                    VALUES (%s, %s, %s, %s, %s, 'PARKED', %s)
-                    """,
-                    (
-                        event.event_id,
-                        sale_id,
-                        event.event_type,
-                        event.occurred_at,
-                        event.amount_minor,
-                        Jsonb(event.model_dump(mode="json")),
-                    ),
-                )
-                _set_event_result(
-                    connection,
-                    event.event_id,
-                    "PARKED",
-                    business_day,
-                )
-                result["parked_count"] += 1
-                continue
-
-            _apply_return_or_void(
+            status, resolved = _apply_event(
                 connection,
-                event.event_id,
-                event.store_id,
+                event,
                 business_day,
-                event.event_type,
-                event.amount_minor,
-                sale_id,
             )
+            result["resolved_count"] += resolved
+            if status == "PARKED":
+                result["parked_count"] += 1
+            elif status == "DECLINED":
+                result["declined_count"] += 1
+            else:
+                result["applied_count"] += 1
 
     return result
 

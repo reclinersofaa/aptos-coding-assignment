@@ -185,6 +185,23 @@ def init_db() -> None:
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS gift_cards (
+            card_id TEXT PRIMARY KEY,
+            balance_minor BIGINT NOT NULL,
+            offline_limit_minor BIGINT NOT NULL DEFAULT 2500,
+            overspend_flagged BOOLEAN NOT NULL DEFAULT FALSE,
+            overspend_minor BIGINT NOT NULL DEFAULT 0
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS loyalty_accounts (
+            account_id TEXT PRIMARY KEY,
+            points_balance BIGINT NOT NULL DEFAULT 0,
+            negative_balance_flagged BOOLEAN NOT NULL DEFAULT FALSE,
+            online_burns_frozen BOOLEAN NOT NULL DEFAULT FALSE
+        )
+        """,
     )
 
     with get_connection() as connection:

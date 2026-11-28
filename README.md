@@ -1,8 +1,8 @@
 # P2 — Offline-First POS Ledger
 
-This project builds an offline-first point-of-sale ledger that accepts store events which may be duplicated, delayed, or received out of order. It aims to keep sales and gift-card balances correct across offline periods.
+This project builds an offline-first point-of-sale ledger that accepts store events which may be duplicated, delayed, or received out of order. It protects sales, gift-card balances, and loyalty points across offline periods.
 
-The current implementation is Phase 1: a two-replica FastAPI service, PostgreSQL event storage, idempotent sale ingestion, and store-day totals. All monetary values are integer minor units.
+The current implementation covers Phases 1–3: a two-replica FastAPI service, idempotent event ingestion, orphan return/void resolution, business-day adjustments, gift cards, loyalty points, and deterministic read-model rebuilding. Money and points use integer values.
 
 ## Run
 
@@ -35,9 +35,13 @@ docker compose down
 ## Current API
 
 - `GET /health` — replica health response.
-- `POST /events/batch` — ingest one or more sale events in a single transaction. Repeated `event_id` values are counted as duplicates and do not change totals.
-- `GET /totals/{store_id}/{business_day}` — fetch one store-day total; returns 404 if no total exists.
+- `POST /events/batch` — ingest sale, return, void, gift-card redemption, and loyalty earn/burn events in one transaction. Repeated `event_id` values do not apply twice. Returns and voids referencing an unseen sale are parked and resolved when the sale arrives.
+- `POST /day-close` — close a store business day using `{"store_id":"store-001","business_day":"2026-11-23"}`.
+- `GET /totals/{store_id}/{business_day}` — fetch totals, close state, and linked adjustments; returns 404 if no total exists.
 - `GET /totals?store_id={store_id}` — list totals, optionally filtered by store.
+- `POST /gift-cards` and `GET /gift-cards/{card_id}` — create a gift card and read its balance and offline limit.
+- `GET /loyalty/{account_id}` — read a loyalty balance and its negative-balance/frozen-burn flags.
+- `GET /totals/checksum` and `POST /admin/rebuild` — get a deterministic totals hash and rebuild the read model from the event log.
 
 Example batch body:
 
@@ -59,27 +63,33 @@ Example batch body:
 
 The sale is worth 1,250 minor units (for example, 12.50 in a currency with 100 minor units per major unit). Events before 02:00 belong to the previous calendar date for business-day totals.
 
+Returns use `referenced_sale_id` and are limited to the remaining sale balance. A void reverses the remaining unreturned balance. Effects for a closed business day are recorded as linked adjustments on the next open day; the closed day's total remains unchanged. Call `/day-close` at 02:00 using an external scheduler.
+
 ## What Works So Far
 
 - Docker Compose runs one PostgreSQL database and two FastAPI replicas.
 - Both replicas initialize the schema under a PostgreSQL transaction-scoped advisory lock.
 - A bounded PostgreSQL connection pool is shared by each app process.
-- Sale batches are applied atomically. `event_id` uniqueness prevents replayed events from applying twice, including across replicas.
+- Sale, return, and void batches are applied atomically. `event_id` uniqueness prevents replayed events from applying twice, including across replicas.
 - Sale amounts and loyalty point deltas use strict integer validation; amounts are stored as PostgreSQL `BIGINT`.
-- Sales update `sales_index` and `store_day_totals`.
-- Live-replica tests cover duplicate sale delivery across both replicas and the 02:00 business-day boundary. Run them with:
+- Sales update `sales_index` and `store_day_totals`; orphan returns and voids are resolved when the matching sale arrives.
+- Day closes are stored per store and date. Late effects are recorded in `adjustments` and applied on the next open business day.
+- Totals include `is_closed` and linked adjustment details.
+- Online gift-card redemptions lock the card and reject insufficient balances. Offline redemptions enforce the per-card limit and flag overspend.
+- Loyalty earns and offline burns update integer point balances; negative balances freeze online burns until earnings restore a nonnegative balance.
+- Rebuilding the totals read model is transactional and returns a deterministic SHA-256 checksum.
+- Live-replica tests cover idempotency, business-day assignment, orphan resolution, day-close adjustments, gift cards, loyalty, and rebuild checksums. Run them with:
 
 ```powershell
 py -m pip install pytest
-py -m pytest tests\test_idempotency_and_order.py -v
+py -m pytest tests\test_idempotency_and_order.py tests\test_orphans_and_day_close.py tests\test_giftcards_and_loyalty.py tests\test_rebuild_sha256.py -v
 ```
 
 The tests expect the Compose services to be running. `pytest` is a development test dependency and is not included in the minimal runtime `requirements.txt`.
 
 ## Missing / Known Limits
 
-- Only `sale` events are accepted. Returns, voids, orphan-event parking and resolution, day-close locking, and closed-day adjustments are not implemented yet.
-- Gift-card redemption protection, offline overspend handling, and loyalty earn/burn are not implemented.
-- The read model rebuild and SHA-256 verification, load harness, and performance targets are not implemented.
-- Events are bucketed by the 02:00 business-day boundary, but late-event behavior for already-closed days is not implemented.
+- The load harness and 100k-event / 50-RPS performance targets are not implemented yet.
+- Day close is triggered through `/day-close`; automatic scheduling at 02:00 is not included. Business-day calculation uses the event timestamp's local offset; per-store timezone configuration is not implemented.
+- Offline gift-card overspend has a flag and balance record, but no manual reconciliation workflow.
 - This is an assessment-stage development setup, not production-ready; it has no authentication or production secret management.
