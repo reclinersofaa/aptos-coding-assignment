@@ -6,8 +6,19 @@ from fastapi import FastAPI, HTTPException
 
 from app.config import REPLICA_ID
 from app.db import close_pool, init_db
-from app.ledger import get_store_day_total, ingest_batch, list_store_totals
-from app.models import BatchIn, BatchOut, StoreDayTotalOut
+from app.ledger import (
+    close_business_day,
+    get_store_day_total,
+    ingest_batch,
+    list_store_totals,
+)
+from app.models import (
+    BatchIn,
+    BatchOut,
+    DayCloseIn,
+    DayCloseOut,
+    StoreDayTotalOut,
+)
 
 
 @asynccontextmanager
@@ -30,6 +41,11 @@ def health() -> dict[str, str]:
 @app.post("/events/batch", response_model=BatchOut)
 def post_event_batch(batch: BatchIn) -> BatchOut:
     return BatchOut(**ingest_batch(batch.events))
+
+
+@app.post("/day-close", response_model=DayCloseOut)
+def post_day_close(request: DayCloseIn) -> DayCloseOut:
+    return close_business_day(request.store_id, request.business_day)
 
 
 @app.get(
