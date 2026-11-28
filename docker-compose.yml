@@ -1,3 +1,43 @@
-# P2 starter deployment.
-# Final configuration will contain app-1, app-2, and one PostgreSQL container.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pos_ledger}
+      POSTGRES_USER: ${POSTGRES_USER:-pos_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pos_dev_password}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
 
+  app-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      REPLICA_ID: app-1
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pos_user}:${POSTGRES_PASSWORD:-pos_dev_password}@db:5432/${POSTGRES_DB:-pos_ledger}
+    ports:
+      - "8001:8000"
+
+  app-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      REPLICA_ID: app-2
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pos_user}:${POSTGRES_PASSWORD:-pos_dev_password}@db:5432/${POSTGRES_DB:-pos_ledger}
+    ports:
+      - "8002:8000"
+
+volumes:
+  postgres_data:
