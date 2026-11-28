@@ -2,7 +2,7 @@
 
 This project builds an offline-first point-of-sale ledger that accepts store events which may be duplicated, delayed, or received out of order. It protects sales, gift-card balances, and loyalty points across offline periods.
 
-The current implementation covers Phases 1–4: a two-replica FastAPI service, idempotent event ingestion, orphan return/void resolution, business-day adjustments, gift cards, loyalty points, deterministic read-model rebuilding, and an evaluation harness. Money and points use integer values.
+The current implementation covers: a two-replica FastAPI service, idempotent event ingestion, orphan return/void resolution, business-day adjustments, gift cards, loyalty points, deterministic read-model rebuilding, and an evaluation harness. Money and points use integer values.
 
 ## Run
 
