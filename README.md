@@ -32,6 +32,30 @@ Stop the services while retaining the PostgreSQL data volume:
 docker compose down
 ```
 
+## Evaluation Harness and Singular Live-Replica Tests
+
+Run from the repository root with Python 3.10 or newer installed on your host. Keep the Compose services running.
+
+```powershell
+python -m harness.run_harness --events 1000 --batch-size 100 --read-rps 10 --seed 42
+```
+
+Run the full 100k-event workload with concurrent totals reads:
+
+```powershell
+python -m harness.run_harness --events 100000 --batch-size 500 --read-rps 50 --seed 42
+```
+
+The harness checks the worked examples, compares generated store-day totals with independent ground truth, verifies atomic read visibility, and rebuilds the read model to compare SHA-256 checksums. It generates 12% duplicate events, 3% orphan returns/voids, and 20 buffered offline batches. Runs write test data to the persistent database volume.
+
+Both runs passed all 16 checks locally. The 100k run processed 100,000 events at about 797 events/s, observed 50 RPS, reported no partial snapshots, and matched totals across 24 store-day rows. Throughput may vary by machine.
+
+Singular Tests:
+```powershell
+python -m pip install pytest
+python -m pytest tests\test_idempotency_and_order.py tests\test_orphans_and_day_close.py tests\test_giftcards_and_loyalty.py tests\test_rebuild_sha256.py -v
+```
+
 ## Current API
 
 - `GET /health` — replica health response.
@@ -78,35 +102,14 @@ Returns use `referenced_sale_id` and are limited to the remaining sale balance. 
 - Online gift-card redemptions lock the card and reject insufficient balances. Offline redemptions enforce the per-card limit and flag overspend.
 - Loyalty earns and offline burns update integer point balances; negative balances freeze online burns until earnings restore a nonnegative balance.
 - Rebuilding the totals read model is transactional and returns a deterministic SHA-256 checksum.
-- Live-replica tests cover idempotency, business-day assignment, orphan resolution, day-close adjustments, gift cards, loyalty, and rebuild checksums. Run them with:
-
-```powershell
-py -m pip install pytest
-py -m pytest tests\test_idempotency_and_order.py tests\test_orphans_and_day_close.py tests\test_giftcards_and_loyalty.py tests\test_rebuild_sha256.py -v
-```
+- Live-replica tests cover idempotency, business-day assignment, orphan resolution, day-close adjustments, gift cards, loyalty, and rebuild checksums. 
 
 The tests expect the Compose services to be running. `pytest` is a development test dependency and is not included in the minimal runtime `requirements.txt`.
-
-## Evaluation Harness
-
-With the Compose services running, try a quick smoke run:
-
-```powershell
-py -m harness.run_harness --events 1000 --batch-size 100 --read-rps 10 --seed 42
-```
-
-Run the full 100k-event workload with concurrent totals reads:
-
-```powershell
-py -m harness.run_harness --events 100000 --batch-size 500 --read-rps 50 --seed 42
-```
-
-The harness checks the worked examples, compares generated store-day totals with independent ground truth, verifies atomic read visibility, and rebuilds the read model to compare SHA-256 checksums. It generates 12% duplicate events, 3% orphan returns/voids, and 20 buffered offline batches. Runs write test data to the persistent database volume.
-
-Both runs passed all 16 checks locally. The 100k run processed 100,000 events at about 797 events/s, observed 50 RPS, reported no partial snapshots, and matched totals across 24 store-day rows. Throughput may vary by machine.
 
 ## Missing / Known Limits
 
 - Day close is triggered through `/day-close`; automatic scheduling at 02:00 is not included. Business-day calculation uses the event timestamp's local offset; per-store timezone configuration is not implemented.
+- The offline gift-card limit applies per redemption, not to cumulative offline exposure. Repeated spends across disconnected terminals can exceed the configured limit; terminal/store credit leases are not implemented.
+- Rebuilding after a zero-effect void on a separate business day may create a zero-valued totals row and change the checksum. The current rebuild tests do not cover this case.
 - Offline gift-card overspend has a flag and balance record, but no manual reconciliation workflow.
 - This is an assessment-stage development setup, not production-ready; it has no authentication or production secret management.
