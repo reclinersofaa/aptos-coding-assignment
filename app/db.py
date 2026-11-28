@@ -151,6 +151,40 @@ def init_db() -> None:
             PRIMARY KEY (store_id, business_day)
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS business_days (
+            store_id TEXT NOT NULL,
+            business_day DATE NOT NULL,
+            is_closed BOOLEAN NOT NULL DEFAULT FALSE,
+            closed_at TIMESTAMPTZ NULL,
+            PRIMARY KEY (store_id, business_day)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS orphan_events (
+            event_id TEXT PRIMARY KEY,
+            referenced_sale_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            occurred_at TIMESTAMPTZ NOT NULL,
+            amount_minor BIGINT NOT NULL,
+            status TEXT NOT NULL,
+            resolved_at TIMESTAMPTZ NULL,
+            payload JSONB NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS adjustments (
+            adjustment_id TEXT PRIMARY KEY,
+            source_event_id TEXT NOT NULL,
+            store_id TEXT NOT NULL,
+            original_business_day DATE NOT NULL,
+            effective_business_day DATE NOT NULL,
+            adjustment_type TEXT NOT NULL,
+            amount_minor BIGINT NOT NULL,
+            referenced_sale_id TEXT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """,
     )
 
     with get_connection() as connection:
